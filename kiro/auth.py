@@ -32,6 +32,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 from datetime import datetime, timezone, timedelta
 from enum import Enum
 from pathlib import Path
@@ -77,9 +78,15 @@ class AuthType(Enum):
         - Uses https://oidc.{region}.amazonaws.com/token
         - Form body: grant_type=refresh_token&client_id=...&client_secret=...&refresh_token=...
         - Requires clientId and clientSecret from credentials file
+    
+    EXTERNAL_IDP: Kiro IDE login via external identity provider (e.g. Microsoft Entra ID, Okta)
+        - Token file has authMethod="external_idp", tokenEndpoint, clientId, scopes
+        - Refresh: OAuth2 refresh_token grant against the IdP's tokenEndpoint (public client)
+        - API requests must include header "TokenType: EXTERNAL_IDP"
     """
     KIRO_DESKTOP = "kiro_desktop"
     AWS_SSO_OIDC = "aws_sso_oidc"
+    EXTERNAL_IDP = "external_idp"
 
 
 class KiroAuthManager:
@@ -156,6 +163,10 @@ class KiroAuthManager:
         
         # Enterprise Kiro IDE specific fields
         self._client_id_hash: Optional[str] = None  # clientIdHash from Enterprise Kiro IDE
+        
+        # External IdP (Kiro IDE authMethod="external_idp") specific fields
+        self._is_external_idp: bool = False
+        self._token_endpoint: Optional[str] = None  # IdP OAuth2 token endpoint
         
         # Auto-detected API region from credentials
         # This is separate from SSO region because q.amazonaws.com endpoints
@@ -238,7 +249,10 @@ class KiroAuthManager:
         AWS SSO OIDC credentials contain clientId and clientSecret.
         Kiro Desktop credentials do not contain these fields.
         """
-        if self._client_id and self._client_secret:
+        if self._is_external_idp:
+            self._auth_type = AuthType.EXTERNAL_IDP
+            logger.info("Detected auth type: External IdP (Kiro IDE)")
+        elif self._client_id and self._client_secret:
             self._auth_type = AuthType.AWS_SSO_OIDC
             logger.info("Detected auth type: AWS SSO OIDC (kiro-cli)")
         else:
@@ -427,6 +441,11 @@ class KiroAuthManager:
                 self._detected_api_region = data['region']
                 logger.debug(f"Region from JSON credentials: {data['region']}")
             
+            # Newer Kiro IDE versions (e.g. external IdP login) don't write profileArn
+            # into the token file; it lives in the IDE's globalStorage profile.json instead.
+            if not self._profile_arn:
+                self._load_profile_arn_from_kiro_ide()
+            
             # Load clientIdHash and device registration for Enterprise Kiro IDE
             if 'clientIdHash' in data:
                 self._client_id_hash = data['clientIdHash']
@@ -437,6 +456,13 @@ class KiroAuthManager:
                 self._client_id = data['clientId']
             if 'clientSecret' in data:
                 self._client_secret = data['clientSecret']
+            
+            # External IdP login from Kiro IDE (Entra ID, Okta, ...)
+            if data.get('authMethod') == 'external_idp' or data.get('provider') == 'ExternalIdp':
+                self._is_external_idp = True
+                self._token_endpoint = data.get('tokenEndpoint')
+                if 'scopes' in data:
+                    self._scopes = data['scopes']
             
             # Parse expiresAt
             if 'expiresAt' in data:
@@ -454,6 +480,57 @@ class KiroAuthManager:
             
         except Exception as e:
             logger.error(f"Error loading credentials from file: {e}")
+    
+    @staticmethod
+    def _get_kiro_ide_profile_path() -> Path:
+        """
+        Returns the path to Kiro IDE's profile.json (stores the selected profile ARN).
+        
+        - Windows: %APPDATA%/Kiro/User/globalStorage/kiro.kiroagent/profile.json
+        - macOS:   ~/Library/Application Support/Kiro/User/globalStorage/kiro.kiroagent/profile.json
+        - Linux:   ~/.config/Kiro/User/globalStorage/kiro.kiroagent/profile.json
+        """
+        if os.name == "nt":
+            base = Path(os.getenv("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        elif sys.platform == "darwin":
+            base = Path.home() / "Library" / "Application Support"
+        else:
+            base = Path(os.getenv("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+        return base / "Kiro" / "User" / "globalStorage" / "kiro.kiroagent" / "profile.json"
+    
+    def _load_profile_arn_from_kiro_ide(self) -> None:
+        """
+        Loads profile ARN from Kiro IDE's profile.json as a fallback.
+        
+        Also auto-detects API region from the ARN if no region was found
+        in the credentials file.
+        """
+        try:
+            profile_path = self._get_kiro_ide_profile_path()
+            if not profile_path.exists():
+                logger.debug(f"Kiro IDE profile file not found: {profile_path}")
+                return
+            
+            with open(profile_path, 'r', encoding='utf-8') as f:
+                profile_data = json.load(f)
+            
+            arn = profile_data.get("arn", "") if isinstance(profile_data, dict) else ""
+            if not arn:
+                return
+            
+            self._profile_arn = arn
+            logger.info(f"Profile ARN loaded from Kiro IDE profile: {profile_path}")
+            
+            # ARN format: arn:aws:codewhisperer:REGION:account:profile/id
+            parts = arn.split(":")
+            if (
+                not self._detected_api_region
+                and len(parts) >= 4
+                and re.match(r'^[a-z]+-[a-z]+-\d+$', parts[3])
+            ):
+                self._detected_api_region = parts[3]
+        except Exception as e:
+            logger.warning(f"Failed to load profile ARN from Kiro IDE profile: {e}")
     
     def _load_enterprise_device_registration(self, client_id_hash: str) -> None:
         """
@@ -509,7 +586,9 @@ class KiroAuthManager:
             existing_data['refreshToken'] = self._refresh_token
             if self._expires_at:
                 existing_data['expiresAt'] = self._expires_at.isoformat()
-            if self._profile_arn:
+            # External IdP token files are shared with Kiro IDE, which keeps the
+            # profile ARN in its own profile.json, so don't add fields to them.
+            if self._profile_arn and not self._is_external_idp:
                 existing_data['profileArn'] = self._profile_arn
             
             # Save
@@ -676,10 +755,97 @@ class KiroAuthManager:
             ValueError: If refresh token is not set or response doesn't contain accessToken
             httpx.HTTPError: On HTTP request error
         """
-        if self._auth_type == AuthType.AWS_SSO_OIDC:
+        if self._auth_type == AuthType.EXTERNAL_IDP:
+            await self._refresh_token_external_idp()
+        elif self._auth_type == AuthType.AWS_SSO_OIDC:
             await self._refresh_token_aws_sso_oidc()
         else:
             await self._refresh_token_kiro_desktop()
+    
+    def _reload_external_idp_token_if_newer(self) -> bool:
+        """
+        Re-reads the token file in case Kiro IDE has already refreshed it.
+        
+        Returns:
+            True if the file contained a token that is newer and still valid
+        """
+        if not self._creds_file:
+            return False
+        previous_expiry = self._expires_at
+        self._load_credentials_from_file(self._creds_file)
+        if (
+            self._access_token
+            and self._expires_at
+            and (previous_expiry is None or self._expires_at > previous_expiry)
+            and not self.is_token_expiring_soon()
+        ):
+            logger.info(f"Using newer token from {self._creds_file}, expires: {self._expires_at.isoformat()}")
+            return True
+        return False
+    
+    async def _refresh_token_external_idp(self) -> None:
+        """
+        Refreshes token via the external IdP (Kiro IDE authMethod="external_idp").
+        
+        Mirrors Kiro IDE: standard OAuth2 refresh_token grant to the tokenEndpoint
+        stored in the token file, as a public client (client_id, no secret).
+        
+        Raises:
+            ValueError: If required fields are missing or response has no access_token
+            httpx.HTTPStatusError: On HTTP error from the IdP
+        """
+        if self._reload_external_idp_token_if_newer():
+            return
+        
+        if not self._refresh_token:
+            raise ValueError("Refresh token is not set")
+        if not self._token_endpoint:
+            raise ValueError("tokenEndpoint is not set in credentials file (required for external IdP)")
+        if not self._client_id:
+            raise ValueError("clientId is not set in credentials file (required for external IdP)")
+        
+        logger.info("Refreshing Kiro token via external IdP...")
+        
+        form = {
+            "grant_type": "refresh_token",
+            "client_id": self._client_id,
+            "refresh_token": self._refresh_token,
+        }
+        if self._scopes:
+            form["scope"] = " ".join(self._scopes) if isinstance(self._scopes, list) else self._scopes
+        
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                self._token_endpoint,
+                data=form,
+                headers={"Accept": "application/json"},
+            )
+            if response.status_code != 200:
+                try:
+                    err = response.json()
+                    logger.error(
+                        f"External IdP refresh failed: status={response.status_code}, "
+                        f"error={err.get('error')}, description={err.get('error_description')}"
+                    )
+                except Exception:
+                    logger.error(f"External IdP refresh failed: status={response.status_code}")
+                if response.status_code in (400, 401):
+                    logger.error("Refresh token rejected by IdP. Sign in to Kiro IDE again to renew it.")
+                response.raise_for_status()
+            result = response.json()
+        
+        new_access_token = result.get("access_token")
+        if not new_access_token:
+            raise ValueError("External IdP response does not contain access_token")
+        
+        self._access_token = new_access_token
+        if result.get("refresh_token"):
+            self._refresh_token = result["refresh_token"]
+        expires_in = int(result.get("expires_in", 3600))
+        self._expires_at = datetime.now(timezone.utc) + timedelta(seconds=expires_in - 60)
+        
+        logger.info(f"Token refreshed via external IdP, expires: {self._expires_at.isoformat()}")
+        self._save_credentials_to_file()
     
     async def _refresh_token_kiro_desktop(self) -> None:
         """

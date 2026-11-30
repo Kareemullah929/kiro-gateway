@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import httpx
 
 from kiro.auth import KiroAuthManager, AuthType
-from kiro.config import TOKEN_REFRESH_THRESHOLD, get_aws_sso_oidc_url
+from kiro.config import TOKEN_REFRESH_THRESHOLD, get_aws_sso_oidc_url, get_kiro_api_host
 
 
 class TestKiroAuthManagerInitialization:
@@ -519,8 +519,9 @@ class TestAuthTypeEnum:
         print("Verification: AuthType contains AWS_SSO_OIDC...")
         assert AuthType.AWS_SSO_OIDC.value == "aws_sso_oidc"
         
-        print(f"Comparing value count: Expected 2, Got {len(AuthType)}")
-        assert len(AuthType) == 2
+        print(f"Comparing value count: Expected 3, Got {len(AuthType)}")
+        assert AuthType.EXTERNAL_IDP.value == "external_idp"
+        assert len(AuthType) == 3
 
 
 # =============================================================================
@@ -620,6 +621,192 @@ class TestKiroAuthManagerAwsSsoCredentialsFile:
         print("Verification: auth_type stays KIRO_DESKTOP...")
         print(f"Comparing auth_type: Expected KIRO_DESKTOP, Got {manager.auth_type}")
         assert manager.auth_type == AuthType.KIRO_DESKTOP
+
+
+class TestKiroAuthManagerKiroIdeProfileFallback:
+    """Tests for loading profileArn from Kiro IDE profile.json when token file lacks it."""
+    
+    @staticmethod
+    def _write_token_file(tmp_path, extra=None):
+        data = {
+            "accessToken": "ext_access_token",
+            "refreshToken": "ext_refresh_token",
+            "expiresAt": "2099-01-01T00:00:00.000Z",
+            "authMethod": "external_idp",
+            "provider": "ExternalIdp",
+        }
+        data.update(extra or {})
+        path = tmp_path / "kiro-auth-token.json"
+        path.write_text(json.dumps(data))
+        return str(path)
+    
+    @staticmethod
+    def _write_profile(profile_path, arn):
+        profile_path.parent.mkdir(parents=True, exist_ok=True)
+        profile_path.write_text(json.dumps({"arn": arn, "name": "Test"}))
+    
+    def test_profile_arn_loaded_from_ide_profile(self, tmp_path, isolate_kiro_ide_profile):
+        """
+        What it does: Token file without profileArn picks it up from Kiro IDE profile.json.
+        Purpose: Avoid 'profileArn is required for this request' 400 errors (external IdP login).
+        """
+        arn = "arn:aws:codewhisperer:eu-central-1:111122223333:profile/ABC"
+        self._write_profile(isolate_kiro_ide_profile, arn)
+        
+        manager = KiroAuthManager(creds_file=self._write_token_file(tmp_path))
+        
+        assert manager.profile_arn == arn
+        assert manager.api_host == get_kiro_api_host("eu-central-1")
+    
+    def test_token_file_profile_arn_takes_priority(self, tmp_path, isolate_kiro_ide_profile):
+        """
+        What it does: profileArn in token file is not overridden by profile.json.
+        Purpose: Keep explicit credentials authoritative.
+        """
+        self._write_profile(isolate_kiro_ide_profile, "arn:aws:codewhisperer:us-east-1:1:profile/IDE")
+        file_arn = "arn:aws:codewhisperer:us-east-1:2:profile/FILE"
+        
+        manager = KiroAuthManager(
+            creds_file=self._write_token_file(tmp_path, {"profileArn": file_arn})
+        )
+        
+        assert manager.profile_arn == file_arn
+    
+    def test_region_field_not_overridden_by_ide_profile(self, tmp_path, isolate_kiro_ide_profile):
+        """
+        What it does: region in token file wins over region parsed from IDE profile ARN.
+        Purpose: Preserve existing region priority.
+        """
+        self._write_profile(isolate_kiro_ide_profile, "arn:aws:codewhisperer:eu-central-1:1:profile/X")
+        
+        manager = KiroAuthManager(
+            creds_file=self._write_token_file(tmp_path, {"region": "us-east-1"})
+        )
+        
+        assert manager.profile_arn == "arn:aws:codewhisperer:eu-central-1:1:profile/X"
+        assert manager.api_host == get_kiro_api_host("us-east-1")
+    
+    def test_missing_or_invalid_ide_profile_is_ignored(self, tmp_path, isolate_kiro_ide_profile):
+        """
+        What it does: Missing or malformed profile.json leaves profile_arn as None.
+        Purpose: Fallback must never break credential loading.
+        """
+        creds = self._write_token_file(tmp_path)
+        assert KiroAuthManager(creds_file=creds).profile_arn is None
+        
+        isolate_kiro_ide_profile.parent.mkdir(parents=True, exist_ok=True)
+        isolate_kiro_ide_profile.write_text("not json")
+        manager = KiroAuthManager(creds_file=creds)
+        assert manager.profile_arn is None
+        assert manager._access_token == "ext_access_token"
+
+
+class TestKiroAuthManagerExternalIdp:
+    """Tests for Kiro IDE external IdP logins (authMethod="external_idp")."""
+    
+    TOKEN_ENDPOINT = "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"
+    
+    @classmethod
+    def _write_token_file(cls, tmp_path, expires_at="2099-01-01T00:00:00.000Z"):
+        data = {
+            "accessToken": "ext_access_token",
+            "refreshToken": "ext_refresh_token",
+            "expiresAt": expires_at,
+            "authMethod": "external_idp",
+            "provider": "ExternalIdp",
+            "tokenEndpoint": cls.TOKEN_ENDPOINT,
+            "issuerUrl": "https://login.microsoftonline.com/tenant/v2.0",
+            "clientId": "client-123",
+            "scopes": "api://x/codewhisperer:conversations offline_access",
+            "externalIdpRegion": "us-east-1",
+        }
+        path = tmp_path / "kiro-auth-token.json"
+        path.write_text(json.dumps(data))
+        return path
+    
+    def test_detects_external_idp_auth_type(self, tmp_path):
+        """
+        What it does: Token file with authMethod=external_idp is detected as EXTERNAL_IDP.
+        Purpose: Route refresh and headers correctly for external IdP logins.
+        """
+        manager = KiroAuthManager(creds_file=str(self._write_token_file(tmp_path)))
+        assert manager.auth_type == AuthType.EXTERNAL_IDP
+        assert manager._token_endpoint == self.TOKEN_ENDPOINT
+    
+    def test_headers_include_token_type(self, tmp_path):
+        """
+        What it does: API headers include TokenType: EXTERNAL_IDP for external IdP.
+        Purpose: Without this header the API returns 403 'bearer token is invalid'.
+        """
+        from kiro.utils import get_kiro_headers
+        manager = KiroAuthManager(creds_file=str(self._write_token_file(tmp_path)))
+        assert get_kiro_headers(manager, "tok")["TokenType"] == "EXTERNAL_IDP"
+    
+    def test_headers_without_token_type_for_kiro_desktop(self, temp_creds_file):
+        """
+        What it does: Kiro Desktop auth does not send TokenType header.
+        Purpose: Keep existing behavior for other auth types.
+        """
+        from kiro.utils import get_kiro_headers
+        manager = KiroAuthManager(creds_file=temp_creds_file)
+        assert "TokenType" not in get_kiro_headers(manager, "tok")
+    
+    @pytest.mark.asyncio
+    async def test_refresh_uses_idp_token_endpoint(self, tmp_path):
+        """
+        What it does: Refresh posts an OAuth2 refresh_token grant to the IdP tokenEndpoint.
+        Purpose: Kiro Desktop refresh endpoint rejects external IdP refresh tokens (401).
+        """
+        path = self._write_token_file(tmp_path, expires_at="2000-01-01T00:00:00.000Z")
+        manager = KiroAuthManager(creds_file=str(path))
+        
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "access_token": "new_access", "refresh_token": "new_refresh", "expires_in": 3600
+        }
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_response)
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        
+        with patch("kiro.auth.httpx.AsyncClient", return_value=mock_client):
+            token = await manager.get_access_token()
+        
+        assert token == "new_access"
+        args, kwargs = mock_client.post.call_args
+        assert args[0] == self.TOKEN_ENDPOINT
+        assert kwargs["data"] == {
+            "grant_type": "refresh_token",
+            "client_id": "client-123",
+            "refresh_token": "ext_refresh_token",
+            "scope": "api://x/codewhisperer:conversations offline_access",
+        }
+        
+        saved = json.loads(path.read_text())
+        assert saved["accessToken"] == "new_access"
+        assert saved["refreshToken"] == "new_refresh"
+        assert saved["authMethod"] == "external_idp"
+        assert "profileArn" not in saved
+    
+    @pytest.mark.asyncio
+    async def test_refresh_uses_newer_token_from_file(self, tmp_path):
+        """
+        What it does: If Kiro IDE already refreshed the file, use that token without calling the IdP.
+        Purpose: Avoid unnecessary refresh requests.
+        """
+        path = self._write_token_file(tmp_path, expires_at="2000-01-01T00:00:00.000Z")
+        manager = KiroAuthManager(creds_file=str(path))
+        
+        data = json.loads(path.read_text())
+        data.update({"accessToken": "ide_refreshed", "expiresAt": "2099-01-01T00:00:00.000Z"})
+        path.write_text(json.dumps(data))
+        
+        with patch("kiro.auth.httpx.AsyncClient") as mock_client_cls:
+            token = await manager.force_refresh()
+        
+        assert token == "ide_refreshed"
+        mock_client_cls.assert_not_called()
 
 
 # =============================================================================

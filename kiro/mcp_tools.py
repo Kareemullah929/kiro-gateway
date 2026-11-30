@@ -41,6 +41,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from loguru import logger
 
 from kiro.tokenizer import count_message_tokens, count_tokens
+from kiro.utils import get_token_type_header
 
 # Import debug_logger
 try:
@@ -151,7 +152,8 @@ async def call_kiro_mcp_api(
         headers = {
             "Authorization": f"Bearer {token}",
             "x-amzn-codewhisperer-optout": "false",
-            "Content-Type": "application/json"
+            "Content-Type": "application/json",
+            **get_token_type_header(auth_manager),
         }
         
         mcp_url = f"{auth_manager.q_host}/mcp"

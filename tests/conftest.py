@@ -102,6 +102,22 @@ def setup_test_environment(tmp_path_factory):
     print("🧹 Test environment cleaned up")
 
 
+@pytest.fixture(autouse=True)
+def isolate_kiro_ide_profile(tmp_path, monkeypatch):
+    """
+    Prevents tests from reading the real Kiro IDE profile.json on the developer machine.
+    
+    Points the profile path to a non-existent file in a per-test temp directory.
+    Tests that need a profile.json can write to the returned path.
+    """
+    from kiro.auth import KiroAuthManager
+    profile_path = tmp_path / "kiro_ide_profile" / "profile.json"
+    monkeypatch.setattr(
+        KiroAuthManager, "_get_kiro_ide_profile_path", staticmethod(lambda: profile_path)
+    )
+    return profile_path
+
+
 @pytest.fixture
 def mock_env_vars(monkeypatch):
     """

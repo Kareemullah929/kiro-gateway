@@ -76,7 +76,7 @@ def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
     """
     fingerprint = auth_manager.fingerprint
     
-    return {
+    headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/x-amz-json-1.0",
         "x-amz-target": "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
@@ -87,6 +87,21 @@ def get_kiro_headers(auth_manager: "KiroAuthManager", token: str) -> dict:
         "amz-sdk-invocation-id": str(uuid.uuid4()),
         "amz-sdk-request": "attempt=1; max=3",
     }
+    headers.update(get_token_type_header(auth_manager))
+    return headers
+
+
+def get_token_type_header(auth_manager: "KiroAuthManager") -> dict:
+    """
+    Returns the TokenType header required for non-default token types.
+    
+    Kiro IDE sends "TokenType: EXTERNAL_IDP" for external IdP logins;
+    without it the API rejects the bearer token with 403.
+    """
+    from kiro.auth import AuthType
+    if getattr(auth_manager, "auth_type", None) == AuthType.EXTERNAL_IDP:
+        return {"TokenType": "EXTERNAL_IDP"}
+    return {}
 
 
 def generate_completion_id() -> str:
